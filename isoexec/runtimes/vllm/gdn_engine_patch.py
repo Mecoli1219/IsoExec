@@ -114,11 +114,10 @@ def enable_state_features(features, environ=None) -> dict[str, str]:
 def resumable_engine_args_for(*, speculative: bool) -> tuple[frozenset[str], str]:
     """``(features to allow, why the rest are off)`` for an integration choosing engine defaults.
 
-    ``speculative`` says the deployment runs speculative decoding, which no GDN composition admits;
-    with it on, chunked prefill and prefix caching are turned off too rather than left to fail later.
+    Speculative verification needs separate blocks for every candidate prefix.
     """
     if speculative:
-        return frozenset(), "speculative decoding is refused for GDN models"
+        return frozenset(), "speculative verification requires dedicated GDN state blocks"
     allowed = resumable_engine_args()
     if allowed:
         return allowed, ""
@@ -136,7 +135,7 @@ def resumable_engine_args_for(*, speculative: bool) -> tuple[frozenset[str], str
 def admitted_engine_args() -> frozenset[str]:
     """Which :data:`INCOMPATIBLE_ENGINE_ARGS` the selected GDN composition admits. Environment only.
 
-    Speculative decoding is never admitted. The native composition admits chunked prefill and prefix
+    Speculative verification is checked separately. The native composition admits chunked prefill and prefix
     caching (:func:`native_gdn_composition`). A private pool admits chunked prefill with its resume flag
     (a continuation chunk resumes from the carried row), and CPR also prefix caching with the boundary store
     on (``ISOEXEC_GDN_CPR_APC``, which needs the resume flag too).
@@ -173,6 +172,12 @@ def assert_engine_args_compatible(kwargs: dict, *, capturing: bool) -> None:
     refuse_incompatible_flags()
 
     admitted = admitted_engine_args()
+    spec = kwargs.get("speculative_config")
+    if spec is not None:
+        method = spec.get("method") if isinstance(spec, dict) else getattr(spec, "method", None)
+        admitted = frozenset({"speculative_config"}) if (
+            method == "mtp" and native_gdn_composition()
+        ) else frozenset()
     incompatible = tuple(k for k in INCOMPATIBLE_ENGINE_ARGS if k not in admitted)
     bad = [k for k in incompatible if kwargs.get(k)]
     # A prefix-cache hit resumes the state vLLM saved at a block boundary. Only "align" saves state
@@ -411,6 +416,56 @@ def _decode_slots(md, n_dec: int):
     return view
 
 
+def _verify_mtp(rg, md, mixed_qkv, a, b):
+    """Run ordinary one-token target steps, preserving each possible accepted prefix."""
+    if not getattr(rg, "_native", False) or not getattr(rg, "_native_kernels", False):
+        raise RuntimeError("MTP verification requires native recurrent GDN state")
+    # FULL replay updates the padded metadata buffers, not Python request counts.
+    blocks = md.spec_state_indices_tensor.long()
+    count, width = blocks.shape
+    accepted = md.num_accepted_tokens[:count].long()
+    starts = md.spec_query_start_loc[:count + 1].long()
+    lengths = starts[1:] - starts[:-1]
+    valid = (lengths == 0) | ((lengths > 0) & (lengths <= width) & (accepted >= 1) & (accepted <= width))
+    pages = min(rg.conv_state.shape[0], rg.ssm_state.shape[0])
+    valid_blocks = (lengths[:, None] == 0) | ((blocks >= 0) & (blocks < pages))
+    torch.ops.aten._assert_async.msg(valid.all() & valid_blocks.all(), "Invalid GDN MTP metadata")
+    previous = blocks.gather(1, (accepted - 1).clamp(0, width - 1)[:, None]).flatten()
+    # Each inactive lane gets its own scratch output, never a live token or a duplicate scatter index.
+    tokens = md.num_actual_tokens
+    out = mixed_qkv.new_zeros((tokens + count, rg.num_v_heads, rg.head_v_dim))
+    scratch = torch.arange(count, device=blocks.device) + tokens
+    for offset in range(width):
+        active = lengths > offset
+        slots = torch.where(active, blocks[:, offset], NULL_BLOCK_ID)
+        source = previous if offset == 0 else blocks[:, offset - 1]
+        # Read the previous step's accepted state before overwriting any candidate.
+        # Rejected suffixes are never used as inputs to the next verification.
+        if slots.is_cuda:
+            from .gdn_mtp import copy_state
+
+            copy_state(rg.conv_state, source, slots)
+            copy_state(rg.ssm_state, source, slots)
+        else:
+            live = slots != NULL_BLOCK_ID
+            for state in (rg.conv_state, rg.ssm_state):
+                state.index_copy_(0, slots[live], state.index_select(0, source[live]))
+        packed = torch.where(active, starts[:-1] + offset, 0)
+        indices = md.spec_token_indx.index_select(0, packed).long()
+        result = rg.decode(slots, mixed_qkv.index_select(0, indices), a.index_select(0, indices),
+                           b.index_select(0, indices))
+        out.index_copy_(0, torch.where(active, indices, scratch), result)
+    if md.num_prefills or md.num_decodes:
+        from copy import copy
+
+        other = copy(md)
+        other.spec_sequence_masks = None
+        other.num_actual_tokens = md.num_prefill_tokens + md.num_decode_tokens
+        indices = md.non_spec_token_indx[:other.num_actual_tokens].long()
+        out[indices] = recurrent_core(rg, other, mixed_qkv[indices], a[indices], b[indices])
+    return out[:tokens]
+
+
 @torch.no_grad()
 def recurrent_core(rg, md, mixed_qkv, a, b):
     """Run one GDN layer's core for a vLLM batch: ``GDNAttentionMetadata`` -> RecurrentGDN.
@@ -424,10 +479,7 @@ def recurrent_core(rg, md, mixed_qkv, a, b):
     global CALL_COUNT
     CALL_COUNT += 1
     if md.spec_sequence_masks is not None:
-        raise RuntimeError(
-            "[isoexec-gdn] speculative decoding advances ssm_state several tokens at a time with the "
-            "spec kernels. Disable spec decode for bitwise IsoExec."
-        )
+        return _verify_mtp(rg, md, mixed_qkv, a, b)
 
     n_dec, n_pre = md.num_decodes, md.num_prefills
     if n_dec == 0 and n_pre == 0:

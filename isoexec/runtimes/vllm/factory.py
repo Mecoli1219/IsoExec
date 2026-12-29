@@ -76,6 +76,11 @@ class DenseVllmModel(model.VllmModel, SupportsMRoPE, SupportsPP):
     ``score_temperature`` sets the logprob reporting temperature, defaulting to one.
     """
 
+    @property
+    def model(self):
+        """vLLM's MTP loader inspects target.model; the drafter loads its own HF embedding and head."""
+        return self.body
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         from isoexec.core import load_timers
 

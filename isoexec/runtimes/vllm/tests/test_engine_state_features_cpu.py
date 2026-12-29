@@ -81,6 +81,50 @@ def test_a_flag_turned_off_explicitly_refuses_the_feature(monkeypatch):
         patch.enable_state_features(["enable_chunked_prefill"])
 
 
+@pytest.mark.parametrize("capturing", [False, True])
+def test_only_native_mtp_can_verify_drafts(monkeypatch, capturing):
+    _env(monkeypatch, NATIVE)
+    args = {"speculative_config": {"method": "mtp"}}
+    patch.assert_engine_args_compatible(args, capturing=capturing)
+    with pytest.raises(ValueError, match="enable_prefix_caching"):
+        patch.assert_engine_args_compatible({**args, "enable_prefix_caching": True}, capturing=capturing)
+    _env(monkeypatch, CPR)
+    with pytest.raises(ValueError, match="speculative_config"):
+        patch.assert_engine_args_compatible(args, capturing=capturing)
+
+
+def test_mtp_reuses_only_accepted_state_and_restores_token_order():
+    from types import SimpleNamespace
+
+    import torch
+
+    class State:
+        _native = _native_kernels = True
+        num_v_heads = head_v_dim = 1
+        conv_state = torch.tensor([0, 10, 99, 20, 30])
+        ssm_state = torch.tensor([0, 100, 999, 200, 300])
+
+        def decode(self, slots, x, a, b):
+            assert slots.shape == (3,)
+            live = slots != 0
+            self.conv_state[slots[live]] += x[live, 0]
+            self.ssm_state[slots[live]] += self.conv_state[slots[live]]
+            return self.ssm_state[slots, None, None]
+
+    md = SimpleNamespace(num_spec_decodes=2, spec_state_indices_tensor=torch.tensor([[1, 2], [3, 4], [0, 0]]),
+                         num_accepted_tokens=torch.tensor([1, 2, 1]), spec_query_start_loc=torch.tensor([0, 2, 3, 3]),
+                         spec_token_indx=torch.tensor([1, 2, 0]), num_actual_tokens=6, num_prefills=0, num_decodes=0)
+    state = State()
+    x = torch.tensor([[3], [1], [2]])
+    result = patch._verify_mtp(state, md, x, x, x)
+    assert result.flatten().tolist() == [333, 111, 124, 0, 0, 0]
+    assert state.conv_state.tolist() == [0, 11, 13, 33, 30]
+    assert state.ssm_state.tolist() == [0, 111, 124, 333, 300]
+    md.num_accepted_tokens[0] = 3
+    with pytest.raises(RuntimeError, match="Invalid GDN MTP metadata"):
+        patch._verify_mtp(state, md, x, x, x)
+
+
 def test_speculative_decoding_turns_both_features_off(monkeypatch):
     _env(monkeypatch, NATIVE)
     allowed, reason = patch.resumable_engine_args_for(speculative=True)

@@ -93,6 +93,35 @@ def test_flag_defaults_off_and_expands_every_component(monkeypatch):
     assert isoexec_config.apply(enabled) == []
 
 
+@pytest.mark.parametrize("rollout", ["true", "false"])
+def test_mtp_training_refused_before_config_changes(rollout):
+    from omegaconf import OmegaConf
+
+    from isoexec.integrations.verl import config as ix
+
+    cfg = _compose("model_engine=megatron", "isoexec.enable=true", "actor_rollout_ref.model.mtp.enable=true",
+                   "actor_rollout_ref.model.mtp.enable_train=true", f"actor_rollout_ref.model.mtp.enable_rollout={rollout}")
+    before = OmegaConf.to_container(cfg, resolve=False)
+    with pytest.raises(ValueError, match=r"actor_rollout_ref\.model\.mtp\.enable_train=false"):
+        ix.apply(cfg)
+    assert OmegaConf.to_container(cfg, resolve=False) == before
+
+
+def test_mtp_keeps_native_drafter_and_selects_recurrent_target():
+    from isoexec.integrations.verl import config as ix
+
+    cfg = _compose("model_engine=megatron", "isoexec.enable=true", "actor_rollout_ref.model.mtp.enable=true",
+                   "actor_rollout_ref.model.mtp.enable_rollout=true", "actor_rollout_ref.model.mtp.enable_train=false")
+    ix.apply(cfg)
+    rollout = cfg.actor_rollout_ref.rollout
+    assert rollout.mtp.enable and rollout.mtp.enable_rollout and not rollout.mtp.enable_train
+    assert not rollout.enforce_eager and not rollout.engine_kwargs.vllm.async_scheduling
+    assert not rollout.enable_prefix_caching and not rollout.enable_chunked_prefill
+    env = cfg.ray_kwargs.ray_init.runtime_env.env_vars
+    assert env.ISOEXEC_GDN_KERNEL == "recurrent" and env.ISOEXEC_GDN_NATIVE_STATE == "1"
+    assert ix.apply(cfg) == []
+
+
 @pytest.mark.parametrize("key", ["use_fp64_gumbel", "use-fp64-gumbel"])
 @pytest.mark.parametrize("steps", ["1", "null"])
 def test_fp64_gumbel_refused_before_ray(key, steps):

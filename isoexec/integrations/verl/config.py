@@ -158,6 +158,9 @@ def apply(config: Any) -> list[str]:
     from isoexec.runtimes.vllm.validation import validate_sampler_kwargs
 
     validate_sampler_kwargs(OmegaConf.select(config, "actor_rollout_ref.rollout.engine_kwargs.vllm"))
+    model_mtp = OmegaConf.select(config, "actor_rollout_ref.model.mtp")
+    if model_mtp and model_mtp.get("enable") and model_mtp.get("enable_train"):
+        raise ValueError("IsoExec supports rollout-only MTP; set actor_rollout_ref.model.mtp.enable_train=false")
     if config.get("model_engine", "megatron") not in (None, "megatron") and "model_engine" in config:
         raise ValueError(f"isoexec.enable=true requires model_engine=megatron, got {config.model_engine!r}")
     changes = []
@@ -177,6 +180,20 @@ def apply(config: Any) -> list[str]:
                          "total_training_steps=1, ppo_epochs=1 and ppo_mini_batch_size=train_batch_size. "
                          "Omit the override for regular training.")
     required = dict(REQUIRED)
+    mtp = OmegaConf.select(config, "actor_rollout_ref.rollout.mtp")
+    native_mtp = bool(mtp and mtp.get("enable") and mtp.get("enable_rollout") and mtp.get("method", "mtp") == "mtp")
+    if native_mtp:
+        # Every accepted prefix needs its own native state block. Select the same
+        # recurrent kernels for training and verification before workers import them.
+        for name, value in {
+            "ISOEXEC_GDN_KERNEL": "recurrent",
+            "ISOEXEC_GDN_NATIVE_KERNELS": "1",
+            "ISOEXEC_GDN_NATIVE_STATE": "1",
+            "ISOEXEC_GDN_CPR_MIN_PAGES": "0",
+            "ISOEXEC_GDN_CPR_APC": "",
+            "ISOEXEC_GDN_CPR_SLEEP": "0",
+        }.items():
+            required[f"ray_kwargs.ray_init.runtime_env.env_vars.{name}"] = value
     if multi_step:
         # N-step training (trainer.IsoExecPPOTrainerSyncMultiStep) compares every step's rollout and
         # allows validation, which publishes no rows.
@@ -219,7 +236,7 @@ def apply(config: Any) -> list[str]:
         key = "actor_rollout_ref.rollout.engine_kwargs.vllm.async_scheduling"
         old = OmegaConf.select(config, key, default=None)
         # Async scheduling is on wherever the GDN state stays exact under it (_async_scheduling_safe).
-        want = _async_scheduling_safe()
+        want = not native_mtp and _async_scheduling_safe()
         if old is not want:
             OmegaConf.update(config, key, want, force_add=True)
             changes.append(f"{key}: {old!r} -> {want}")

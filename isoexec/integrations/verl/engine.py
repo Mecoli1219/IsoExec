@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from copy import copy
 from functools import partial
 from typing import Any, cast
 
@@ -66,8 +67,6 @@ def validate_engine_config(engine_config: Any, model_config: Any) -> None:
         raise ValueError("IsoExec verl engine does not support megatron.pad_to_length")
     if model_config.lora_rank or model_config.lora.get("rank", 0):
         raise ValueError("IsoExec verl engine does not support LoRA")
-    if model_config.mtp.enable:
-        raise ValueError("IsoExec verl engine does not support MTP")
     if engine_config.override_transformer_config.get("fp8") or engine_config.override_transformer_config.get("fp4"):
         raise ValueError("IsoExec verl engine does not support low-precision training recipes")
     etp = engine_config.expert_tensor_parallel_size
@@ -120,6 +119,12 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
 
     def __init__(self, model_config, engine_config, optimizer_config, checkpoint_config):
         validate_engine_config(engine_config, model_config)
+        if model_config.mtp.enable:
+            from verl.workers.config.model import MtpConfig
+
+            # Inherited Megatron hooks check mtp.enable even when enable_train is false.
+            model_config = copy(model_config)
+            model_config.mtp = MtpConfig(enable=False)
         super().__init__(model_config, engine_config, optimizer_config, checkpoint_config)
         self._isoexec_optimizer = None
         self._isoexec_optimizer_steps = 0

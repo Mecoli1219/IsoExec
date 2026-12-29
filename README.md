@@ -109,6 +109,12 @@ Run the following command instead of checking `step_complete` and look for `"pas
 python examples/verl_mrv2/collect_receipt.py --run-dir "$RUN_DIR" --case "$CASE" --out "$RUN_DIR/receipt.json"
 ```
 
+For experimental rollout-only MTP with a Qwen3.5-family checkpoint, set `actor_rollout_ref.model.mtp.enable=true`,
+`actor_rollout_ref.model.mtp.enable_rollout=true` and `actor_rollout_ref.model.mtp.enable_train=false`.
+vLLM loads the frozen draft head from the checkpoint. IsoExec verifies candidates with the recurrent
+target using the configured CUDA graph mode (default `FULL_AND_PIECEWISE`). Async scheduling,
+prefix caching and chunked prefill stay off. The draft head is not trained or updated with the policy.
+
 ## Supported Models and Hardware
 
 | Model | NVIDIA GPUs | Package | Checkpoints |

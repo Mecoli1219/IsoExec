@@ -27,6 +27,24 @@ def _model_config(**overrides):
     return SimpleNamespace(**values)
 
 
+def test_rollout_mtp_is_hidden_from_megatron_without_mutating_shared_config(monkeypatch):
+    from verl.workers.config.model import MtpConfig
+
+    from isoexec.integrations.verl.engine import IsoExecMegatronEngine, MegatronEngineWithLMHead
+
+    def init(self, model_config, *args):
+        self.model_config = model_config
+
+    monkeypatch.setattr(MegatronEngineWithLMHead, "__init__", init)
+    draft = MtpConfig(enable=True, enable_rollout=True, num_speculative_tokens=3)
+    shared = _model_config(mtp=draft)
+    engine = IsoExecMegatronEngine(shared, _engine_config(), None, None)
+    assert not engine.model_config.mtp.enable
+    assert not engine.model_config.mtp.enable_rollout
+    assert shared.mtp is draft and draft.enable and draft.enable_rollout
+    assert draft.num_speculative_tokens == 3
+
+
 def test_engine_refuses_unimplemented_megatron_options():
     from isoexec.integrations.verl.engine import validate_engine_config
 
